@@ -284,12 +284,35 @@ func handleDeleteMatches(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func newMux() *http.ServeMux {
+// withCORS mirrors the Python server's CORSMiddleware: every origin may call
+// the API without credentials, and preflight requests are answered directly.
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		w.Header().Add("Vary", "Origin")
+
+		if requested := r.Header.Get("Access-Control-Request-Headers"); requested != "" {
+			w.Header().Set("Access-Control-Allow-Headers", requested)
+		} else {
+			w.Header().Set("Access-Control-Allow-Headers", "*")
+		}
+		w.Header().Set("Access-Control-Max-Age", "600")
+
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func newMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /matches", handlePostMatches)
 	mux.HandleFunc("POST /matches/{token}/reveal", handleRevealMatch)
 	mux.HandleFunc("DELETE /matches", handleDeleteMatches)
-	return mux
+	return withCORS(mux)
 }
 
 func main() {

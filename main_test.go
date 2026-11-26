@@ -445,3 +445,44 @@ func TestUnknownTokenIsAClientError(t *testing.T) {
 		t.Fatalf("unexpected detail: %s", w.Body.String())
 	}
 }
+
+func TestCORSPreflightIsAllowed(t *testing.T) {
+	pairs := decodePairs(t, do(t, "POST", "/matches", simpleNamesPayload()))
+	token := pairs[0].Token
+
+	req := httptest.NewRequest("OPTIONS", "/matches/"+token+"/reveal", nil)
+	req.Header.Set("Origin", "http://localhost:4200")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	req.Header.Set("Access-Control-Request-Headers", "content-type")
+	w := httptest.NewRecorder()
+	newMux().ServeHTTP(w, req)
+
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for preflight, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("unexpected allow-origin %q", got)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, "POST") {
+		t.Fatalf("unexpected allow-methods %q", got)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Headers"); got != "content-type" {
+		t.Fatalf("unexpected allow-headers %q", got)
+	}
+
+	// Preflight must not spend the token.
+	if code, _ := fetchTarget(t, token); code != http.StatusOK {
+		t.Fatalf("preflight consumed the token: got %d", code)
+	}
+}
+
+func TestCORSHeadersArePresentOnAPIResponses(t *testing.T) {
+	for _, w := range []*httptest.ResponseRecorder{
+		do(t, "POST", "/matches", simpleNamesPayload()),
+		do(t, "POST", "/matches/unknown/reveal", nil),
+	} {
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Fatalf("expected allow-origin *, got %q", got)
+		}
+	}
+}
