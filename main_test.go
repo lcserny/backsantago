@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func do(t *testing.T, method, path string, body any) *httptest.ResponseRecorder {
@@ -125,15 +126,15 @@ func TestCanRevealMatchOnlyOnce(t *testing.T) {
 	}
 
 	secondResponse := do(t, "POST", "/matches/"+first.Token+"/reveal", nil)
-	if secondResponse.Code != 400 {
-		t.Fatalf("expected 400, got %d: %s", secondResponse.Code, secondResponse.Body.String())
+	if secondResponse.Code != http.StatusGone {
+		t.Fatalf("expected 410, got %d: %s", secondResponse.Code, secondResponse.Body.String())
 	}
 }
 
 func TestRevealThrowsIfNotFound(t *testing.T) {
 	w := do(t, "POST", "/matches/nonexistent-token/reveal", nil)
-	if w.Code != 400 {
-		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusGone {
+		t.Fatalf("expected 410, got %d: %s", w.Code, w.Body.String())
 	}
 	var err struct {
 		Detail string `json:"detail"`
@@ -338,7 +339,7 @@ func TestConcurrentRevealsConsumeTokenOnlyOnce(t *testing.T) {
 			switch w.Code {
 			case http.StatusOK:
 				succeeded.Add(1)
-			case http.StatusBadRequest:
+			case http.StatusGone:
 				rejected.Add(1)
 			default:
 				t.Errorf("unexpected status %d: %s", w.Code, w.Body.String())
@@ -365,8 +366,8 @@ func TestNewGameInvalidatesPreviousGameTokens(t *testing.T) {
 	}
 
 	for _, pair := range oldPairs {
-		if code, _ := fetchTarget(t, pair.Token); code != http.StatusBadRequest {
-			t.Fatalf("stale token for %s returned %d, want 400", pair.Name, code)
+		if code, _ := fetchTarget(t, pair.Token); code != http.StatusGone {
+			t.Fatalf("stale token for %s returned %d, want 410", pair.Name, code)
 		}
 	}
 	for _, pair := range newPairs {
@@ -435,12 +436,11 @@ func TestPrefetchGETDoesNotConsumeToken(t *testing.T) {
 	}
 }
 
-func TestUnknownTokenIsAClientError(t *testing.T) {
+func TestUnknownTokenIsGone(t *testing.T) {
 	w := do(t, "POST", "/matches/does-not-exist/reveal", nil)
-	if w.Code < 400 || w.Code >= 500 {
-		t.Fatalf("expected a 4xx status, got %d", w.Code)
+	if w.Code != http.StatusGone {
+		t.Fatalf("expected 410, got %d: %s", w.Code, w.Body.String())
 	}
-	// TODO: tighten this to 404 when API status codes are cleaned up.
 	if !strings.Contains(w.Body.String(), "token not found") {
 		t.Fatalf("unexpected detail: %s", w.Body.String())
 	}
@@ -485,4 +485,172 @@ func TestCORSHeadersArePresentOnAPIResponses(t *testing.T) {
 			t.Fatalf("expected allow-origin *, got %q", got)
 		}
 	}
+}
+
+// doRaw posts a raw, undecoded body so tests can exercise the strict JSON
+// decoder with payloads the typed do() helper cannot express.
+func doRaw(t *testing.T, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	newMux().ServeHTTP(w, req)
+	return w
+}
+
+func TestWrongMethodIsRejected(t *testing.T) {
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/matches"},
+		{"PUT", "/matches"},
+		{"GET", "/matches/some-token/reveal"},
+	} {
+		w := do(t, tc.method, tc.path, nil)
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s: expected 405, got %d: %s", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestUnknownJSONFieldIsRejected(t *testing.T) {
+	w := doRaw(t, "POST", "/matches", `{"names":{"leo":[],"sabina":[]},"extra":true}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "invalid JSON body") {
+		t.Fatalf("unexpected detail: %s", w.Body.String())
+	}
+}
+
+func TestTrailingJSONDataIsRejected(t *testing.T) {
+	w := doRaw(t, "POST", "/matches", `{"names":{"leo":[],"sabina":[]}}{"names":{}}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "trailing data") {
+		t.Fatalf("unexpected detail: %s", w.Body.String())
+	}
+}
+
+func TestEmptyJSONBodyIsRejected(t *testing.T) {
+	w := doRaw(t, "POST", "/matches", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// FuzzPostMatches feeds arbitrary bytes to the decode path to make sure
+// malformed input never crashes the server and always yields a 4xx.
+func FuzzPostMatches(f *testing.F) {
+	f.Add([]byte(`{"names":{"leo":[],"sabina":[]}}`))
+	f.Add([]byte(`{}`))
+	f.Add([]byte(`{"names":`))
+	f.Add([]byte(`not json`))
+	f.Add([]byte(`{"names":{"a":[],"b":[]}} trailing`))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		req := httptest.NewRequest("POST", "/matches", bytes.NewReader(data))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		newMux().ServeHTTP(w, req)
+		if w.Code >= 500 {
+			t.Fatalf("unexpected status %d for input %q: %s", w.Code, data, w.Body.String())
+		}
+	})
+}
+
+func TestRateLimiterAllowsUpToLimit(t *testing.T) {
+	limiter := newRateLimiter(3, time.Minute)
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		ok, _ := limiter.allow("1.2.3.4", now)
+		if !ok {
+			t.Fatalf("request %d should have been allowed", i+1)
+		}
+	}
+	ok, retryAfter := limiter.allow("1.2.3.4", now)
+	if ok {
+		t.Fatal("expected the 4th request to be blocked")
+	}
+	if retryAfter <= 0 {
+		t.Fatal("expected a positive Retry-After duration")
+	}
+}
+
+func TestRateLimiterIsPerKeyAndExpires(t *testing.T) {
+	limiter := newRateLimiter(1, time.Minute)
+	start := time.Now()
+
+	if ok, _ := limiter.allow("a", start); !ok {
+		t.Fatal("first request from a should be allowed")
+	}
+	if ok, _ := limiter.allow("b", start); !ok {
+		t.Fatal("requests from other keys must not be affected")
+	}
+	if ok, _ := limiter.allow("a", start.Add(59*time.Second)); ok {
+		t.Fatal("request from a should still be blocked mid-window")
+	}
+	if ok, _ := limiter.allow("a", start.Add(61*time.Second)); !ok {
+		t.Fatal("request from a should be allowed after the window resets")
+	}
+}
+
+func TestRateLimitMiddlewareReturns429(t *testing.T) {
+	limiter := newRateLimiter(1, time.Minute)
+	handler := withRateLimit(limiter, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest("POST", "/matches", nil)
+	req.RemoteAddr = "9.9.9.9:5555"
+
+	first := httptest.NewRecorder()
+	handler.ServeHTTP(first, req)
+	if first.Code != http.StatusOK {
+		t.Fatalf("expected 200 for the first request, got %d", first.Code)
+	}
+
+	second := httptest.NewRecorder()
+	handler.ServeHTTP(second, req)
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for the second request, got %d", second.Code)
+	}
+	if second.Header().Get("Retry-After") == "" {
+		t.Fatal("expected a Retry-After header on 429 responses")
+	}
+}
+
+func TestClientIPExtractsForwardedAndRemote(t *testing.T) {
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RemoteAddr = "10.0.0.1:4444"
+	if got := clientIP(req); got != "10.0.0.1" {
+		t.Fatalf("expected 10.0.0.1, got %q", got)
+	}
+
+	req.Header.Set("X-Forwarded-For", "203.0.113.7, 70.41.3.18")
+	if got := clientIP(req); got != "203.0.113.7" {
+		t.Fatalf("expected 203.0.113.7, got %q", got)
+	}
+}
+
+func TestServerHasTimeoutsAndRateLimiting(t *testing.T) {
+	srv := newServer()
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Fatal("expected all server timeouts to be set")
+	}
+
+	// The production handler must be rate limited: hammer it beyond the
+	// allowance from one IP and expect a 429.
+	ts := httptest.NewServer(srv.Handler)
+	defer ts.Close()
+	for i := 0; i <= rateLimitRequests; i++ {
+		resp, err := http.Get(ts.URL + "/matches")
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return
+		}
+	}
+	t.Fatal("expected the rate limiter to reject excess requests")
 }

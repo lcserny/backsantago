@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	crand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -8,9 +9,14 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 )
 
 const (
@@ -18,6 +24,14 @@ const (
 	port    = 7070
 
 	maxBodyBytes = 1 << 20 // 1 MB request body limit
+
+	// Simple per-IP flood protection: at most rateLimitRequests requests per
+	// rateLimitWindow from a single client.
+	rateLimitRequests = 60
+	rateLimitWindow   = time.Minute
+	maxTrackedIPs     = 4096 // lazy sweep threshold for the rate limiter map
+
+	shutdownTimeout = 10 * time.Second
 )
 
 var (
@@ -237,9 +251,19 @@ func handlePostMatches(w http.ResponseWriter, r *http.Request) {
 	// Limit the request body to guard against oversized payloads.
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 
+	// Strict decoding: unknown fields and trailing JSON documents are client
+	// errors, so typos in payloads surface instead of being silently ignored.
 	var body namesWrapper
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, 400, "invalid JSON body")
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+
+	if err := decoder.Decode(&body); err != nil {
+		writeError(w, 400, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+
+	if decoder.More() {
+		writeError(w, 400, "unexpected trailing data in JSON body")
 		return
 	}
 
@@ -271,9 +295,12 @@ func handleRevealMatch(w http.ResponseWriter, r *http.Request) {
 	mu.Unlock()
 
 	if !ok {
-		writeError(w, 400, "token not found")
+		// 410 Gone: the token never existed or was already consumed, and
+		// retrying can never succeed.
+		writeError(w, http.StatusGone, "token not found or already used")
 		return
 	}
+
 	writeJSON(w, 200, map[string]string{"target": target})
 }
 
@@ -307,6 +334,83 @@ func withCORS(next http.Handler) http.Handler {
 	})
 }
 
+// clientIP extracts the best-effort client identifier used for rate limiting.
+// Behind a reverse proxy the real client is in X-Forwarded-For; the header is
+// trusted as-is because this service assumes direct or single-proxy
+// deployment. Without a proxy it falls back to the connection address.
+func clientIP(r *http.Request) string {
+	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+		first, _, _ := strings.Cut(fwd, ",")
+		return strings.TrimSpace(first)
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+type rateWindow struct {
+	count   int
+	resetAt time.Time
+}
+
+// rateLimiter is a minimal fixed-window, per-key request limiter: a small
+// in-memory map with lazy expiration, no goroutines and no dependencies.
+type rateLimiter struct {
+	mu       sync.Mutex
+	windows  map[string]*rateWindow
+	limit    int
+	interval time.Duration
+}
+
+func newRateLimiter(limit int, interval time.Duration) *rateLimiter {
+	return &rateLimiter{
+		windows:  make(map[string]*rateWindow),
+		limit:    limit,
+		interval: interval,
+	}
+}
+
+// allow reports whether a request from key is within the limit, and how long
+// the client should wait before the window resets.
+func (l *rateLimiter) allow(key string, now time.Time) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	w, ok := l.windows[key]
+	if !ok || !now.Before(w.resetAt) {
+		l.windows[key] = &rateWindow{count: 1, resetAt: now.Add(l.interval)}
+		if len(l.windows) > maxTrackedIPs {
+			for k, win := range l.windows {
+				if !now.Before(win.resetAt) {
+					delete(l.windows, k)
+				}
+			}
+		}
+		return true, 0
+	}
+
+	w.count++
+	if w.count > l.limit {
+		return false, w.resetAt.Sub(now)
+	}
+	return true, 0
+}
+
+// withRateLimit rejects requests that exceed the per-client allowance with
+// 429 Too Many Requests.
+func withRateLimit(l *rateLimiter, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ok, retryAfter := l.allow(clientIP(r), time.Now())
+		if !ok {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", int64(retryAfter.Seconds())+1))
+			writeError(w, http.StatusTooManyRequests, "too many requests, slow down")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func newMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /matches", handlePostMatches)
@@ -315,10 +419,41 @@ func newMux() http.Handler {
 	return withCORS(mux)
 }
 
+// newServer builds the production HTTP server: conservative timeouts
+// (mitigating slowloris-style abuse), per-IP rate limiting, and the API mux.
+func newServer() *http.Server {
+	return &http.Server{
+		Addr:    fmt.Sprintf("0.0.0.0:%d", port),
+		Handler: withRateLimit(newRateLimiter(rateLimitRequests, rateLimitWindow), newMux()),
+		// ReadHeaderTimeout guards against slowloris-style header stalls.
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
 func main() {
 	log.SetPrefix(appName + ": ")
 	log.Printf("%s server starting on :%d", appName, port)
-	if err := http.ListenAndServe(fmt.Sprintf("0.0.0.0:%d", port), newMux()); err != nil {
+
+	srv := newServer()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		<-ctx.Done()
+		log.Println("shutdown signal received, draining connections...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("graceful shutdown failed: %v", err)
+		}
+	}()
+
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("%s server failed: %v", appName, err)
 	}
+	log.Println("server stopped")
 }
